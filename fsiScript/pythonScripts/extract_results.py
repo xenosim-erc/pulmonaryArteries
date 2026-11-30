@@ -644,6 +644,9 @@ class FoamCase:
     """Thin wrapper round vtkPOpenFOAMReader for one patch or mesh at a time."""
 
     def __init__(self, case: Path):
+        # The initial 0/ fields are copied, not decomposed, so the reader warns
+        # about every missing processor patch; only errors are worth showing.
+        vtk.vtkLogger.SetStderrVerbosity(vtk.vtkLogger.VERBOSITY_ERROR)
         self.reader = vtk.vtkPOpenFOAMReader()
         self.reader.SetFileName(str(case / "results.foam"))  # need not exist
         self.reader.SetCaseType(0 if (case / "processor0").is_dir() else 1)
@@ -782,6 +785,10 @@ def extract_wall(foam: FoamCase, case: Path, out: Path, rho: float, period: floa
         data = foam.read(wall, float(t), ["wallShearStress", "p"])
         w = cell_array(data, "wallShearStress")
         p = cell_array(data, "p")
+        if w is None and t <= tol:
+            # The initial condition: no wall shear stress is written at t = 0,
+            # and the fluid starts at rest, so it is zero there.
+            w = np.zeros((data.GetNumberOfCells(), 3))
         if w is None or p is None:
             raise ValueError(f"wallShearStress or p missing on the wall at t = {t}")
         wss.append(w * rho)
@@ -821,7 +828,9 @@ def extract_wall(foam: FoamCase, case: Path, out: Path, rho: float, period: floa
     if full_cycle and acc_vec and acc_mag and not inside:
         stop = foam.read(wall, float(t1), [acc_vec, acc_mag])
         e_vec, e_mag = cell_array(stop, acc_vec), cell_array(stop, acc_mag)
-        if at_start:
+        if at_start or t0 <= tol:
+            # Integrals restarted at the cycle start, or the cycle starts at
+            # t = 0 where they are zero (and not written)
             s_vec, s_mag = np.zeros_like(e_vec), np.zeros_like(e_mag)
         else:
             start = foam.read(wall, float(t0), [acc_vec, acc_mag])
