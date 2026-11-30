@@ -155,7 +155,7 @@ def parse_args() -> argparse.Namespace:
             "(default: 4). The sphere is centred on the rim. The default was "
             "chosen when every profile had a one-diameter flow extension, two "
             "radii long, which the sphere had to span to reach the cap's "
-            "feeder vessel; extensions are now off by default, and it has not "
+            "feeder vessel; extensions have since been removed, and it has not "
             "been retuned for that"
         ),
     )
