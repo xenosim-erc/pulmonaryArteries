@@ -29,10 +29,11 @@ GEOMETRY STAGE  (pythonScripts/pulmonary_centerlines.py)
 --------------------------------------------------------
  6. Read and clean the STL             Merge duplicate points, triangulate, drop triangles
                                        the STL lists twice, orient normals.
- 7. Smooth the surface                 Windowed-sinc (Taubin) filter; rims held fixed so the
-                                       open profiles do not move.
- 8. Fill sub-resolution holes          Close any opening below --minimum-profile-radius; a
-                                       scan defect must not become a boundary condition.
+ 7. Smooth the surface                 Windowed-sinc (Taubin) filter, 20 iterations at pass
+                                       band 0.05; rims held fixed so the open profiles do
+                                       not move.
+ 8. Fill sub-resolution holes          Close any opening with a radius below 1 mm; a scan
+                                       defect must not become a boundary condition.
  9. Find the open profiles             Walk the boundary edges into loops; measure each one's
                                        area and centroid.
 10. Extract centerlines                VMTK, sourced from the largest profile to all others;
@@ -42,12 +43,9 @@ GEOMETRY STAGE  (pythonScripts/pulmonary_centerlines.py)
                                        grown by 3 rings and 20 passes at 5% extrusion (scaled
                                        up with it above that).
 12. Re-extract centerlines             The surface moved, so the diameters are recomputed.
-13. Add flow extensions (optional)     Off by default (--extension-diameters 0). A positive
-                                       value extends each profile along its centerline
-                                       direction, ending in a circular planar rim.
-14. Re-establish winding               Only with extensions: the extension filter leaves
-                                       opposed normals; consistent winding is restored here.
-15. Re-measure the profiles            The rims have moved, so they are measured again.
+13. (Removed: flow extensions. The openings are capped on their original rims.)
+14. (Removed: re-winding after the extensions.)
+15. Re-measure the profiles            On the final surface, which is where the caps go.
 16. Cap the surface                    Triangle fan per opening, each tagged with its own
                                        entity id by the VMTK capper.
 17. Name every region                  Largest region becomes 'wall', the cap on the largest
@@ -103,7 +101,8 @@ WALL THICKNESS
 SOLID MESH
 ----------
 32. Extrude the solid wall             varExtrudeMesh offsets the fluid wall along its point
-                                       normals by the mapped thickness, in 3 layers. The
+                                       normals by the mapped thickness, in --wall-layers cell
+                                       layers (default 5). The
                                        normals are first smoothed adaptively, only around the
                                        faces that would fold, until none would; each is turned
                                        at most 45 degrees from the wall normal.
@@ -154,12 +153,16 @@ CASE ASSEMBLY
                                         writes windkessel/ and the probe pressure table, so
                                         the case's Allrun measures the 3D wall compliance
                                         after the prestress (prestress/Allprobe, a step of
-                                        --compliance-pressure-step mmHg) and splits again
+                                        --compliance-pressure-step mmHg, default 5) and splits again
                                         with C less that. Totals Rp, Rd, whole-bed C are
                                         divided across the
                                         outlets by area^(k/2), k = --flow-split-exponent
-                                        (default 2), into 0/fluid/windkesselOutlets, each
-                                        starting at the imaging pressure. The
+                                        (default 2), into 0/fluid/windkesselOutlets. With
+                                        --wk-start settled (default) the outlets start at
+                                        the periodic Windkessel pressure at the start of a
+                                        beat (Allrun recomputes it allowing for the 3D wall
+                                        compliance); with --wk-start imaging, at the imaging
+                                        pressure. The
                                         outlets are recombined in parallel and checked
                                         against the totals; see log.windkesselOutlets.
 45. Scale the run-case meshes           transformPoints -scale on both regions, by

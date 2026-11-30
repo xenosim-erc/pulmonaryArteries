@@ -149,8 +149,7 @@ require_positive_number() {
 if [[ $# -eq 0 ]]; then
     echo "Usage: $0 INPUT.stl [--gaussian-sigma VALUE] [--extrusion-percentage VALUE]" >&2
     echo "       [--output-dir DIR] [--prefix NAME]" >&2
-    echo "       [--smoothing-iterations N] [--smoothing-passband VALUE]" >&2
-    echo "       [--extension-diameters VALUE] [--no-saddle-smoothing]" >&2
+    echo "       [--no-saddle-smoothing]" >&2
     echo "       [--saddle-safety-factor VALUE]" >&2
     echo "       [--saddle-dilation N] [--saddle-iterations N]" >&2
     echo "       [--cells-per-radius VALUE]" >&2
@@ -285,8 +284,12 @@ for ((index = 1; index < ${#arguments[@]}; index++)); do
         --prefix=*)
             output_prefix="${argument#*=}"
             ;;
+        --smoothing-iterations|--smoothing-iterations=*|--smoothing-passband|--smoothing-passband=*|\
+        --minimum-profile-radius|--minimum-profile-radius=*|--extension-diameters|--extension-diameters=*|\
         --skip-centerlines)
-            echo "Error: --skip-centerlines was removed; the run case needs the centerlines" >&2
+            echo "Error: ${argument%%=*} has been removed. Surface smoothing (20 iterations, pass band" >&2
+            echo "0.05) and the 1 mm minimum outlet radius are now fixed, flow extensions are no" >&2
+            echo "longer available, and centerlines are always extracted." >&2
             exit 2
             ;;
         --gaussian-sigma)
@@ -716,16 +719,11 @@ for ((index = 1; index < ${#arguments[@]}; index++)); do
     esac
 done
 
-# Ask for the two wall-model parameters when running interactively and the
-# corresponding options were omitted. Pressing Enter accepts the displayed
-# defaults. Batch jobs have no terminal on stdin, so they use the same defaults
-# without waiting; pass explicit flags in a job script for other values.
-if [[ -z "$gaussian_sigma" ]]; then
-    if [[ -t 0 ]]; then
-        read -r -p "Gaussian smoothing sigma [10.0]: " gaussian_sigma
-    fi
-    gaussian_sigma="${gaussian_sigma:-10.0}"
-fi
+# The diameter smoothing (Gaussian sigma) is not asked for: 10 unless
+# --gaussian-sigma is given. The extrusion percentage is asked for when running
+# interactively and the option was omitted; pressing Enter accepts the default.
+# Batch jobs have no terminal on stdin, so they use the default without waiting.
+gaussian_sigma="${gaussian_sigma:-10.0}"
 
 if [[ -z "$extrusion_percentage" ]]; then
     if [[ -t 0 ]]; then

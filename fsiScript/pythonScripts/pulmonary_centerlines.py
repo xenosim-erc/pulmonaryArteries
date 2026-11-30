@@ -26,6 +26,13 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 Point = tuple[float, float, float]
 
+# Surface preparation, fixed: windowed-sinc (Taubin) smoothing of the input
+# surface, and the radius below which an opening is a scan defect to be filled
+# rather than a vessel outlet (in model units, mm).
+SMOOTHING_ITERATIONS = 20
+SMOOTHING_PASS_BAND = 0.05
+MINIMUM_PROFILE_RADIUS = 1.0
+
 
 def read_stl(filename: Path) -> vtk.vtkPolyData:
     reader = vtk.vtkSTLReader()
@@ -42,7 +49,7 @@ def fill_small_holes(
     """Close open boundaries too small to be a vessel outlet.
 
     Every open boundary is otherwise promoted to an inlet or outlet: it is
-    capped, patched, flow-extended and refined. A pinhole left by a scan defect
+    capped, patched and refined. A pinhole left by a scan defect
     or by a repair tool is therefore treated as a vessel, which both miscounts
     the outlets and asks the mesher for cells orders of magnitude below the
     global size. Holes below minimum_radius are filled into the wall instead.
@@ -488,69 +495,6 @@ def import_vmtk():
     return vtkvmtk
 
 
-# Fraction of each extension over which the real, generally non-circular
-# profile is blended into the circular rim VMTK always produces. Measured on
-# these geometries: 0.5 leaves a 63 degree crease that the solid extrusion
-# folds, 0.8 leaves 41 degrees, and going further buys nothing.
-EXTENSION_TRANSITION_RATIO = 0.8
-
-
-def extend_profiles(
-    surface: vtk.vtkPolyData,
-    centerlines: vtk.vtkPolyData,
-    extension_diameters: float,
-) -> vtk.vtkPolyData:
-    """Add straight flow extensions of the given length to every open profile.
-
-    Each extension follows the local centerline direction and terminates in a
-    circular, planar rim. This makes capping exact, moves the inlet and outlet
-    boundary conditions off the bifurcations, and gives the extruded solid end
-    rings that are genuinely planar and normal to the vessel axis, as the
-    symmetry patches assigned to them require.
-    """
-    vtkvmtk = import_vmtk()
-
-    extensions = vtkvmtk.vtkvmtkPolyDataFlowExtensionsFilter()
-    extensions.SetInputData(surface)
-    extensions.SetCenterlines(centerlines)
-
-    # Extend along the vessel axis rather than the rim normal: on an obliquely
-    # cut profile the rim normal is itself oblique.
-    extensions.SetExtensionModeToUseCenterlineDirection()
-    extensions.SetInterpolationModeToThinPlateSpline()
-
-    # With adaptive length the extension is ExtensionRatio times the profile's
-    # mean radius, so one diameter corresponds to a ratio of two.
-    extensions.SetAdaptiveExtensionLength(1)
-    extensions.SetAdaptiveExtensionRadius(1)
-    extensions.SetAdaptiveNumberOfBoundaryPoints(0)
-    extensions.SetExtensionRatio(2.0 * extension_diameters)
-    extensions.SetTransitionRatio(EXTENSION_TRANSITION_RATIO)
-    extensions.SetCenterlineNormalEstimationDistanceRatio(1.0)
-    extensions.SetNumberOfBoundaryPoints(50)
-    extensions.SetSigma(1.0)
-    extensions.Update()
-
-    # The extension filter emits triangles whose winding does not follow the
-    # surface it was given, which leaves pairs of neighbouring triangles with
-    # opposing normals. Nothing downstream re-orients them: prepare_surface runs
-    # before this stage. Left alone they reach cfMesh as apparent creases and
-    # end up as warped, incorrectly oriented faces in the extruded solid.
-    # Splitting must stay off so the point count is preserved.
-    normals = vtk.vtkPolyDataNormals()
-    normals.SetInputConnection(extensions.GetOutputPort())
-    normals.ConsistencyOn()
-    normals.AutoOrientNormalsOn()
-    normals.SplittingOff()
-    normals.Update()
-
-    output = vtk.vtkPolyData()
-    output.DeepCopy(normals.GetOutput())
-    if output.GetNumberOfCells() == 0:
-        raise RuntimeError("Flow extension produced an empty surface.")
-    return output
-
-
 CELL_ENTITY_IDS = "CellEntityIds"
 
 
@@ -674,9 +618,8 @@ def remesh_caps(
     Only the caps are rebuilt. The wall is handed to the remesher as an excluded
     region, so its triangles are not touched and the rim shared with each cap
     cannot move; the vessel surface that the thickness mapping and the solid
-    extrusion depend on is therefore bit-for-bit what it was. With flow
-    extensions the rims are planar and so are the rebuilt caps; without them
-    each cap spans the original, generally non-planar opening.
+    extrusion depend on is therefore bit-for-bit what it was. Each cap spans
+    the original, generally non-planar opening.
 
     Each cap is sized from the wall it meets rather than from a single global
     length, because the two ends of one geometry are nothing like each other: on
@@ -819,9 +762,8 @@ def write_profiles_csv(
 ) -> None:
     """Record each open profile's size, centre and patch name.
 
-    These are the rims of the surface that is actually meshed, so with flow
-    extensions enabled they are the extended rims, not the original ones. The
-    name ties each rim to its mesh patch, which the Windkessel split needs.
+    These are the rims of the surface that is actually meshed. The name ties
+    each rim to its mesh patch, which the Windkessel split needs.
     """
     filename.parent.mkdir(parents=True, exist_ok=True)
     with filename.open("w", newline="", encoding="utf-8") as handle:
@@ -922,33 +864,6 @@ def parse_args() -> argparse.Namespace:
         "--prefix", default=None, help="output prefix (default: input filename stem)"
     )
     parser.add_argument(
-        "--skip-centerlines",
-        action="store_true",
-        help="skip centerline extraction, and with it the flow extensions",
-    )
-    parser.add_argument(
-        "--minimum-profile-radius",
-        type=float,
-        default=1.0,
-        help=(
-            "open boundaries smaller than this radius, in model units, are "
-            "treated as surface defects and filled rather than being taken for "
-            "vessel outlets; 0 keeps every hole"
-        ),
-    )
-    parser.add_argument(
-        "--smoothing-iterations",
-        type=int,
-        default=20,
-        help="windowed-sinc surface smoothing iterations; 0 disables smoothing",
-    )
-    parser.add_argument(
-        "--smoothing-passband",
-        type=float,
-        default=0.05,
-        help="windowed-sinc pass band; lower smooths more (default: 0.05)",
-    )
-    parser.add_argument(
         "--no-saddle-smoothing",
         action="store_true",
         help="do not round concave saddles at all",
@@ -995,16 +910,6 @@ def parse_args() -> argparse.Namespace:
             "by then at the default dilation; raise it with --saddle-dilation"
         ),
     )
-    parser.add_argument(
-        "--extension-diameters",
-        type=float,
-        default=0.0,
-        help=(
-            "flow-extension length per profile, in local diameters (default: 0, "
-            "no extensions). Any positive value adds straight extensions "
-            "ending in circular, planar rims"
-        ),
-    )
     return parser.parse_args()
 
 
@@ -1018,8 +923,8 @@ def main() -> int:
 
     uncapped, duplicates = prepare_surface(
         read_stl(input_path),
-        smoothing_iterations=args.smoothing_iterations,
-        pass_band=args.smoothing_passband,
+        smoothing_iterations=SMOOTHING_ITERATIONS,
+        pass_band=SMOOTHING_PASS_BAND,
     )
     if duplicates:
         print(f"Removed {duplicates} duplicate triangle(s) from the input STL")
@@ -1028,17 +933,16 @@ def main() -> int:
     # of an open rim, but once a pinhole is closed its lid is ordinary interior
     # surface, and since the hole is smaller than one triangle the smoothing
     # collapses that lid to zero area.
-    uncapped, filled = fill_small_holes(uncapped, args.minimum_profile_radius)
+    uncapped, filled = fill_small_holes(uncapped, MINIMUM_PROFILE_RADIUS)
     if filled:
         print(
             f"Filled {filled} open boundary/boundaries smaller than "
-            f"{args.minimum_profile_radius:g}: too small to be a vessel outlet"
+            f"{MINIMUM_PROFILE_RADIUS:g}: too small to be a vessel outlet"
         )
-    if args.smoothing_iterations > 0:
-        print(
-            f"Smoothed the surface: {args.smoothing_iterations} windowed-sinc "
-            f"iterations at pass band {args.smoothing_passband:g}"
-        )
+    print(
+        f"Smoothed the surface: {SMOOTHING_ITERATIONS} windowed-sinc "
+        f"iterations at pass band {SMOOTHING_PASS_BAND:g}"
+    )
 
     profiles = [profile_area_and_centroid(loop) for loop in boundary_loops(uncapped)]
     if len(profiles) < 2:
@@ -1052,23 +956,17 @@ def main() -> int:
         role = "SOURCE (largest)" if i == source_index else "target"
         print(f"  {i}: area={area:.8g}, centre={centroid}, {role}")
 
-    # Centerlines describe the original anatomy, so they are extracted before
-    # the profiles are extended. They also supply the extension directions.
-    # Surface points on an extension map to the nearest centerline endpoint,
-    # which carries a constant diameter along the straight extension.
-    centerlines = None
     centerlines_path = output_dir / f"{prefix}_centerlines.vtp"
-    if not args.skip_centerlines:
-        centerlines = compute_centerlines(uncapped, profiles)
-        write_vtp(centerlines, centerlines_path)
-        print(f"Wrote {centerlines_path}")
+    centerlines = compute_centerlines(uncapped, profiles)
+    write_vtp(centerlines, centerlines_path)
+    print(f"Wrote {centerlines_path}")
 
     # Round the concave saddles now that the centerlines are available: the
     # threshold at each point is the wall thickness that will be extruded
     # there, divided by the safety factor. Because this moves the surface, the
     # centerlines are re-extracted afterwards so every downstream diameter
     # describes the geometry that is actually meshed.
-    if centerlines is not None and not args.no_saddle_smoothing:
+    if not args.no_saddle_smoothing:
         thickness = local_wall_thickness(
             uncapped, centerlines, args.extrusion_percentage, args.gaussian_sigma
         )
@@ -1091,19 +989,9 @@ def main() -> int:
             centerlines = compute_centerlines(uncapped, profiles)
             write_vtp(centerlines, centerlines_path)
             print(f"Re-extracted centerlines on the rounded surface")
-    elif not args.no_saddle_smoothing:
-        print("Skipping saddle smoothing because centerlines were not extracted.")
 
-    if centerlines is not None and args.extension_diameters > 0.0:
-        uncapped = extend_profiles(uncapped, centerlines, args.extension_diameters)
-        print(
-            f"Extended every profile by {args.extension_diameters:g} diameter(s)"
-        )
-    elif args.extension_diameters > 0.0:
-        print("Skipping flow extensions because centerlines were not extracted.")
-
-    # Re-measure the rims: with flow extensions these are the extended profiles,
-    # which is where the caps and therefore the outlet patches end up.
+    # Re-measure the rims on the final surface, which is where the caps and
+    # therefore the outlet patches end up.
     final_profiles = [
         profile_area_and_centroid(loop) for loop in boundary_loops(uncapped)
     ]

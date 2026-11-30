@@ -41,10 +41,11 @@ wkCompliance         3.14e-8    # m^3/Pa     --wk-compliance
 prestressPressure   10          # mmHg       --prestress-pressure
 
 # Pressure step over which the 3D wall compliance is measured, from the
-# imaging (diastolic) pressure up: a pulse pressure, so the result is the
-# secant compliance over the pulse like the whole-bed value. 10 + 12 = 22 mmHg
-# systolic, within the healthy resting range of 15-25 mmHg (same source).
-compliancePressureStep 12       # mmHg       --compliance-pressure-step
+# imaging pressure up, giving the secant compliance over that step. 5 mmHg for
+# both species: the measurement is approximate (the wall stiffens with
+# pressure, so the compliance depends on the step), and a common step keeps
+# the two species comparable.
+compliancePressureStep 5        # mmHg       --compliance-pressure-step
 
 # Set to "yes" while any value above is a placeholder rather than a value
 # chosen for this animal; meshing.sh then warns
