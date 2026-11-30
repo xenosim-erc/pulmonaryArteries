@@ -624,15 +624,18 @@ energy-budget residual. `massBalanceError` takes off the rate the lumen fills
 (dV/dt, from `fluidMetrics`), and `netStorage_fractionOfInflow` is the net
 filling over the cycle (0 when periodic).
 
-`baseline_*` columns are the same power measures for the case's outlet
-Windkessels alone, with no 3D arteries: the per-outlet RCR models in
-`0/fluid/windkesselOutlets` in parallel, driven by the case's inflow.
-`oscillatoryPowerFraction_minusBaseline` is then what the 3D compliant
-arteries add, which is what should be compared between species: with prescribed
-inflow, the inlet power is set by the downstream load, so most of a difference
-between species in the raw fraction comes from the inflow waveforms and the
-Windkessel parameters (with the template defaults the Windkessels alone give
-0.27 for human and 0.11 for pig).
+`baseline_*` columns are the same power measures for the 0D model of the case,
+driven by its inflow: the per-outlet RCR models in `0/fluid/windkesselOutlets`
+in parallel, and, when the 3D wall's compliance was taken off them (the
+compliance correction, read from `log.windkesselOutlets`), that compliance at
+the inlet (`baseline_wallCompliance_m3pPa`), so the 0D model holds the case's
+total compliance. `oscillatoryPowerFraction_minusBaseline` is then what the 3D
+arteries add beyond a lumped compliance (wave travel, inertia, the wall's
+nonlinearity and losses), which is what should be compared between species:
+with prescribed inflow, the inlet power is set by the downstream load, so most
+of a difference between species in the raw fraction comes from the inflow
+waveforms and the Windkessel parameters. `windkessel_decayPerBeat` is the
+slowest mode of the same 0D model, exp(-T / tau_slow).
 
 If the solver restarted during the last cycle, the upstream OSI function object
 restarted its running integrals from zero; the copy in this repository
@@ -664,7 +667,9 @@ Windkessel-only baseline, coloured and line-styled by species. `--normalise`
 divides volumes by stroke volume; `--cases` picks cases.
 
 Peak systole is the time of peak inflow and end-diastole that of the lowest
-inlet pressure. Pressures and wall shear stresses are kinematic in the solver
+inlet pressure. An event at the first snapshot of the last cycle is taken at
+its last snapshot instead, the same instant a period later, where every field
+is written (t = 0 has no wall shear stress or solid stress). Pressures and wall shear stresses are kinematic in the solver
 and are multiplied by rho from `constant/fluid/transportProperties`. TAWSS and
 OSI are exact when write times fall on both ends of the last cycle, as
 `meshing.sh` arranges (see Inlet flow rate); otherwise they come from the WSS

@@ -362,18 +362,47 @@ def beat_table(times, table, period, end, tol) -> list[dict]:
     return rows
 
 
-def windkessel_decay_per_beat(case: Path, period: float) -> float | None:
-    """exp(-T / (R C)) of the outlet Windkessels: how much a starting error in
-    the compliance charge shrinks per beat (every outlet has the same R C)."""
+def outlet_models(case: Path) -> tuple[list[dict], float]:
+    """The per-outlet three-element Windkessels (Rch, R, C) the case ran with,
+    and the compliance of its 3D wall when that was taken off the outlets
+    (the compliance correction; 0 otherwise)."""
     path = case / "0/fluid/windkesselOutlets"
-    if not path.is_file():
+    outlets = []
+    if path.is_file():
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for block in re.finditer(r"(?:^|\n)\s*(\w+)\s*\n\s*\{(.*?)\}", text, re.S):
+            body = block.group(2)
+            values = {k: re.search(rf"\b{k}\s+([-+0-9.eE]+)\s*;", body) for k in ("R", "Rch", "C")}
+            if all(values.values()):
+                outlets.append({k: float(v.group(1)) for k, v in values.items()})
+    wall = 0.0
+    log = case / "log.windkesselOutlets"
+    if log.is_file():
+        m = re.search(r"whole bed\s+\S+\s+-\s+3D wall\s+([-+0-9.eE]+)",
+                      log.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            wall = float(m.group(1))
+    return outlets, wall
+
+
+def windkessel_decay_per_beat(case: Path, period: float) -> float | None:
+    """How much a starting error in the stored charge shrinks per beat: the
+    slowest mode of the 0D model of the case, exp(-T / tau_slow). With the 3D
+    wall's compliance at the inlet, then Rp, the outlet compliance and Rd (all
+    outlets in parallel), that is the slower of the two modes; without it,
+    tau = Rd C."""
+    outlets, wall = outlet_models(case)
+    if not outlets:
         return None
-    text = path.read_text(encoding="utf-8", errors="replace")
-    r = re.search(r"\bR\s+([-+0-9.eE]+)\s*;", text)
-    c = re.search(r"\bC\s+([-+0-9.eE]+)\s*;", text)
-    if not (r and c):
-        return None
-    return math.exp(-period / (float(r.group(1)) * float(c.group(1))))
+    rp = 1 / sum(1 / o["Rch"] for o in outlets)
+    rd = 1 / sum(1 / o["R"] for o in outlets)
+    co = sum(o["C"] for o in outlets)
+    if wall <= 0:
+        return math.exp(-period / (rd * co))
+    a = np.array([[-1 / (rp * wall), 1 / (rp * wall)],
+                  [1 / (rp * co), -(1 / rp + 1 / rd) / co]])
+    slow = max(np.linalg.eigvals(a).real)  # the eigenvalue nearest zero
+    return math.exp(slow * period)
 
 
 def settling(beats: list[dict], tol_shape: float, tol_mean: float, decay: float | None) -> dict:
@@ -563,19 +592,13 @@ def power_summary(times, table, period, end, tol, cycle: dict) -> dict:
 
 
 def windkessel_baseline(case: Path, times, table, period, end, tol) -> dict:
-    """The same inlet power measures for the outlet Windkessels alone (no 3D
-    arteries): the case's per-outlet RCR models in parallel, driven by its
-    inflow. The FSI values minus these are the effect of the 3D arteries."""
-    path = case / "0/fluid/windkesselOutlets"
-    if not path.is_file():
-        return {}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    outlets = []
-    for block in re.finditer(r"(?:^|\n)\s*(\w+)\s*\n\s*\{(.*?)\}", text, re.S):
-        body = block.group(2)
-        values = {k: re.search(rf"\b{k}\s+([-+0-9.eE]+)\s*;", body) for k in ("R", "Rch", "C")}
-        if all(values.values()):
-            outlets.append({k: float(v.group(1)) for k, v in values.items()})
+    """The same inlet power measures for the 0D model of the case: its
+    per-outlet RCR models in parallel, plus, when the 3D wall's compliance was
+    taken off the outlets, that compliance at the inlet (so the 0D model has
+    the case's total compliance), driven by its inflow. The FSI values minus
+    these are what the 3D arteries add beyond a lumped compliance: wave travel,
+    inertia, the wall's nonlinearity and its losses."""
+    outlets, wall = outlet_models(case)
     if not outlets:
         return {}
     if "Q_inlet_mLps" in table:
@@ -599,6 +622,7 @@ def windkessel_baseline(case: Path, times, table, period, end, tol) -> dict:
     harmonics = np.fft.rfft(flow) / n
     omega = 2 * np.pi * np.arange(len(harmonics)) / period
     admittance = sum(1.0 / (o["Rch"] + o["R"] / (1 + 1j * omega * o["R"] * o["C"])) for o in outlets)
+    admittance = admittance + 1j * omega * wall   # the 3D wall's compliance, at the inlet
     pressure = np.fft.irfft(harmonics / admittance * n, n)
     total = float(np.mean(pressure * flow))
     steady = float(pressure.mean() * flow.mean())
@@ -607,7 +631,9 @@ def windkessel_baseline(case: Path, times, table, period, end, tol) -> dict:
         "baseline_oscillatoryPowerFraction": (total - steady) / total if total else math.nan,
         "baseline_p_mean_mmHg": float(pressure.mean() / MMHG),
         "baseline_p_pulse_mmHg": float(np.ptp(pressure) / MMHG),
-        "_source": source,
+        "baseline_wallCompliance_m3pPa": wall,
+        "_source": source + (f", outlets in parallel with the 3D wall compliance {wall:.4g} m^3/Pa at the inlet"
+                             if wall > 0 else ", outlets only (no compliance correction)"),
     }
 
 
@@ -860,7 +886,11 @@ def extract_wall(foam: FoamCase, case: Path, out: Path, rho: float, period: floa
     def nearest(name):
         if name not in events:
             return None
-        return int(np.argmin(np.abs(snapshot_times - events[name])))
+        i = int(np.argmin(np.abs(snapshot_times - events[name])))
+        # The cycle's first and last snapshots are the same instant a period
+        # apart; use the last, where every field is written (t = 0 has no WSS
+        # or solid stress).
+        return len(snapshot_times) - 1 if i == 0 and full_cycle else i
 
     i_ps, i_ed = nearest("peakSystole"), nearest("endDiastole")
     if i_ed is None:
@@ -985,7 +1015,8 @@ def per_beat_wall(foam: FoamCase, case: Path, rho: float, period: float, tol: fl
     return rows
 
 
-def extract_solid(foam: FoamCase, out: Path, events: dict, meta: dict) -> dict:
+def extract_solid(foam: FoamCase, out: Path, events: dict, meta: dict,
+                  period: float, end: float, tol: float) -> dict:
     """The solid's inner and outer wall surfaces at peak systole and
     end-diastole (the full volume stays in the archived run)."""
     summary: dict = {}
@@ -995,6 +1026,11 @@ def extract_solid(foam: FoamCase, out: Path, events: dict, meta: dict) -> dict:
         if event not in events or not len(foam.times):
             continue
         t = float(foam.times[np.argmin(np.abs(foam.times - events[event]))])
+        # An event at the start of the last cycle is the same instant as its
+        # end; use the end, where the solid stress and F are written.
+        start = end - period
+        if abs(t - start) <= tol and np.any(np.abs(foam.times - end) <= tol):
+            t = float(foam.times[np.argmin(np.abs(foam.times - end))])
         meta.setdefault("solidTimes", {})[event] = t
         for patch in ("innerWall", "outerWall"):
             block = f"/solid/patch/{patch}"
@@ -1210,7 +1246,7 @@ def _extract(case: Path, name: str, out: Path, final: Path, previous_archive, ar
 
     if foam is not None:
         summary.update(extract_wall(foam, case, out, rho, period, end, tol, events, args, meta))
-        summary.update(extract_solid(foam, out, events, meta))
+        summary.update(extract_solid(foam, out, events, meta, period, end, tol))
         wall_beats = per_beat_wall(foam, case, rho, period, tol)
         if wall_beats and len(times):
             by_beat = {b["beat"]: b for b in beats}
