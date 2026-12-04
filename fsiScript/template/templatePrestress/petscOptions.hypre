@@ -1,7 +1,12 @@
 # Nonlinear solver
-# The default line search may sometimes fail; in that case, switch to "basic"
+# Backtracking line search (PETSc's default for newtonls). On a stiff wall
+# mesh the full Newton step of a ramp pass can overshoot, and with "basic"
+# (always take the full step) the next linear solve can then diverge
+# (human_002, ramp pass 4: DIVERGED_ITS); "bt" shortens the step until the
+# residual falls. If a pass instead stops with DIVERGED_LINE_SEARCH, switch
+# this case to "basic".
 -snes_type newtonls
--snes_linesearch_type basic
+-snes_linesearch_type bt
 -snes_rtol 1e-3
 -snes_stol 1e-3
 -snes_atol 1e-6
